@@ -24,12 +24,6 @@ const ALLOWED_ORIGINS = [
   "https://thetrendsnap.com",
   "https://www.thetrendsnap.com",
   "https://admin.thetrendsnap.com",
-  "http://localhost:5173",
-  "http://localhost:5174",
-  "http://localhost:5175",
-  "http://localhost:5180",
-  "http://localhost:4173",
-  "http://localhost:4174",
 ];
 
 /**
@@ -49,13 +43,28 @@ app.use(
       if (!origin || ALLOWED_ORIGINS.includes(origin) || isDevOrigin(origin)) {
         return callback(null, true);
       }
-      return callback(new Error(`Origin not allowed by CORS: ${origin}`));
+      return callback(Object.assign(new Error(`Origin not allowed by CORS: ${origin}`), { status: 403 }));
     },
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allowedHeaders: ["Content-Type", "Authorization"],
     credentials: true,
   })
 );
+
+// Controllers and the error handler answer failures with `err.message`. In
+// production a server error (500, 502, ...) goes out as a generic message
+// instead, so database and driver errors never reach the public. 503 keeps its
+// own message: it is the "database reconnecting" answer below.
+if (process.env.NODE_ENV === "production") {
+  app.use((req, res, next) => {
+    const json = res.json.bind(res);
+    res.json = (body) =>
+      res.statusCode >= 500 && res.statusCode !== 503
+        ? json({ success: false, message: "Internal Server Error" })
+        : json(body);
+    next();
+  });
+}
 
 // Articles carry full rich-text HTML, so the default 100 kb body cap is too low.
 app.use(express.json({ limit: "25mb" }));
@@ -118,7 +127,12 @@ app.get("/api/health/db", async (req, res) => {
       .countDocuments({}, { maxTimeMS: 15000 }),
   }));
 
-  res.json({ db: state, host: mongoose.connection.host, name: mongoose.connection.name, ...ping, ...read });
+  // Host and database name stay out of the public answer in production.
+  const where =
+    process.env.NODE_ENV === "production"
+      ? {}
+      : { host: mongoose.connection.host, name: mongoose.connection.name };
+  res.json({ db: state, ...where, ...ping, ...read });
 });
 
 /* ---- existing ---- */

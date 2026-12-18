@@ -74,9 +74,10 @@ exports.loginAdmin = async (req, res) => {
     const token = jwt.sign(
       { id: admin._id, role: admin.role },
       process.env.JWT_SECRET,
-      { expiresIn: process.env.JWT_EXPIRE }
+      { expiresIn: process.env.JWT_EXPIRE || "7d" }
     );
 
+    admin.password = undefined; // selected for the compare only; never sent back
     res.json({ token, admin });
   } catch (err) {
     res.status(500).json({ message: err.message });
