@@ -1,33 +1,76 @@
-name: Build and deploy
+# Production deploy: admin.thetrendsnap.com (API) and thetrendsnap.com (site)
+#
+# Everything is built on the runner; the server only receives finished files.
+# A push to main deploys the app whose folder changed; a change to this
+# workflow, or a manual "Run workflow", deploys both.
+#
+# Access is one SSH key for the unprivileged `deploy-trendsnap` user. It can
+# write the two release folders and run one fixed reload wrapper, nothing else.
 
-# Push to main -> build -> deploy to the VPS.
-# Pull requests only build, so a broken change is caught before it is merged.
+name: Deploy
+
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - "**/*.md"
-  pull_request:
-    branches: [main]
   workflow_dispatch:
 
-# One deployment at a time. A queued run waits instead of cancelling a live one.
+# One deploy at a time. Queued, not cancelled: killing a run mid-rsync would
+# leave the server holding half a release.
 concurrency:
-  group: production-deploy
+  group: deploy-production
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 env:
-  NODE_VERSION: "20"
-  # Public, build-time values for the site. Override them under
-  # Settings -> Secrets and variables -> Actions -> Variables if they ever change.
-  VITE_API_URL: ${{ vars.VITE_API_URL || 'https://admin.thetrendsnap.com/api' }}
-  VITE_SITE_URL: ${{ vars.VITE_SITE_URL || 'https://thetrendsnap.com' }}
-  VITE_AD_PLACEHOLDER: "false"
+  NODE_VERSION: '24'
+  DEPLOY_HOST: 72.60.221.29
+  DEPLOY_USER: deploy-trendsnap
 
 jobs:
-  build:
-    name: Build
-    runs-on: ubuntu-latest
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      api: ${{ steps.decide.outputs.api }}
+      site: ${{ steps.decide.outputs.site }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - id: decide
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            api=true; site=true
+          elif [ -z "$BEFORE" ] || ! git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+            # First push or rewritten history: no base to diff against.
+            api=true; site=true
+          else
+            changed=$(git diff --name-only "$BEFORE" "$SHA")
+            echo "Changed files:"; echo "$changed" | sed 's/^/  /'
+            api=false; site=false
+            grep -q '^admin\.thetrendsnap\.com/' <<<"$changed" && api=true
+            grep -q '^thetrendsnap\.com/' <<<"$changed" && site=true
+            if grep -q '^\.github/workflows/' <<<"$changed"; then api=true; site=true; fi
+          fi
+          echo "api=$api" >> "$GITHUB_OUTPUT"
+          echo "site=$site" >> "$GITHUB_OUTPUT"
+          printf '### Deploy plan\n- api: `%s`\n- site: `%s`\n' "$api" "$site" >> "$GITHUB_STEP_SUMMARY"
+
+  # API: runtime code plus production node_modules, run on the server as
+  # `node server.js` from /srv/trendsnap-api/release. Secrets (.env) live on the
+  # server only and never pass through here.
+  api:
+    needs: plan
+    if: needs.plan.outputs.api == 'true'
+    runs-on: ubuntu-24.04
+    environment: production
     steps:
       - uses: actions/checkout@v4
 
@@ -35,113 +78,120 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
-          cache-dependency-path: |
-            thetrendsnap.com/package-lock.json
-            admin.thetrendsnap.com/package-lock.json
+          cache-dependency-path: admin.thetrendsnap.com/package-lock.json
 
-      - name: Install frontend dependencies
-        working-directory: thetrendsnap.com
-        run: npm ci --no-audit --no-fund
+      - name: Assemble release
+        # No tests or lint exist yet. The load check below catches syntax
+        # errors and missing modules without a database or a listening port.
+        run: |
+          set -euo pipefail
+          rsync -a \
+            --exclude node_modules --exclude '.env*' --exclude '*.md' \
+            --exclude vite.config.js \
+            admin.thetrendsnap.com/ release/
+          cd release
+          npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+          node -e "require('./app.js'); console.log('API loads')"
+          test -f server.js
 
-      - name: Typecheck frontend
-        working-directory: thetrendsnap.com
-        run: npm run typecheck
+      - name: Configure SSH
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keygen -y -f ~/.ssh/deploy_key >/dev/null || {
+            echo "DEPLOY_SSH_KEY is not a valid OpenSSH private key." >&2; exit 1
+          }
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          echo "SSH_OPTS=-i $HOME/.ssh/deploy_key -o StrictHostKeyChecking=yes -o BatchMode=yes" >> "$GITHUB_ENV"
 
-      - name: Build frontend
-        working-directory: thetrendsnap.com
-        run: npm run build
+      - name: Upload
+        run: rsync -a --delete -e "ssh $SSH_OPTS" release/ "$DEPLOY_USER@$DEPLOY_HOST:/srv/trendsnap-api/release/"
 
-      - name: Install backend dependencies
-        working-directory: admin.thetrendsnap.com
-        run: npm ci --omit=dev --no-audit --no-fund
+      - name: Reload
+        # pm2 is not the deploy user's: the reload goes through a fixed wrapper
+        # it may sudo, which takes no arguments.
+        run: ssh $SSH_OPTS "$DEPLOY_USER@$DEPLOY_HOST" "sudo -n /usr/local/bin/deploy-reload-trendsnap-api"
 
-      - name: Check backend loads
-        working-directory: admin.thetrendsnap.com
-        # Catches syntax errors and missing modules. Nothing listens and no
-        # database is touched: only app.js is required, not server.js.
-        run: node -e "require('./app.js'); console.log('backend loads')"
+      - name: Wait for readiness
+        # Probed on the server itself, so DNS and TLS play no part. /api/health
+        # answers 200 once the process serves; its body names the DB state.
+        run: |
+          ssh $SSH_OPTS "$DEPLOY_USER@$DEPLOY_HOST" '
+            for i in $(seq 1 20); do
+              if body=$(curl -fsS --max-time 5 http://127.0.0.1:9000/api/health); then
+                echo "API is serving: $body"; exit 0
+              fi
+              echo "Attempt $i: not ready yet."; sleep 3
+            done
+            echo "API never became ready." >&2; exit 1
+          '
 
-      - name: Keep the frontend build
-        uses: actions/upload-artifact@v4
-        with:
-          name: web-dist
-          path: thetrendsnap.com/dist
-          retention-days: 3
+      - name: Remove SSH key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key
 
-  deploy:
-    name: Deploy to VPS
-    needs: build
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+  # Site: a static Vite build. nginx serves /srv/thetrendsnap/release directly,
+  # so there is nothing to reload.
+  site:
+    needs: plan
+    if: needs.plan.outputs.site == 'true'
+    runs-on: ubuntu-24.04
     environment: production
+    defaults:
+      run:
+        working-directory: thetrendsnap.com
     env:
-      SERVER_HOST: ${{ secrets.SERVER_HOST }}
-      SERVER_USER: ${{ secrets.SERVER_USER }}
-      SERVER_PORT: ${{ secrets.SERVER_PORT || '22' }}
-      REMOTE_STAGE: /var/www/.deploy/thetrendsnap/incoming
+      # Public build-time values, baked into the bundle. Never put a secret here.
+      VITE_API_URL: https://admin.thetrendsnap.com/api
+      VITE_SITE_URL: https://thetrendsnap.com
     steps:
       - uses: actions/checkout@v4
 
-      - name: Download frontend build
-        uses: actions/download-artifact@v4
+      - uses: actions/setup-node@v4
         with:
-          name: web-dist
-          path: stage/web-dist
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: thetrendsnap.com/package-lock.json
 
-      - name: Prepare upload
-        run: |
-          # Source only: dependencies are installed on the server and env files
-          # never leave it.
-          rsync -a --exclude node_modules --exclude dist --exclude '.env*' --exclude '*.tsbuildinfo' \
-            thetrendsnap.com/ stage/web-src/
-          rsync -a --exclude node_modules --exclude '.env*' \
-            admin.thetrendsnap.com/ stage/api/
-          cp deploy/remote-deploy.sh stage/remote-deploy.sh
-          test -f stage/web-dist/index.html
+      - run: npm ci --no-audit --no-fund
 
-      - name: Set up SSH
+      - name: Build
+        # Regenerates the sitemap from the live API (static routes only if it
+        # cannot be reached), type-checks, then runs vite build.
+        run: npm run build
+
+      - name: Configure SSH
         env:
-          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
-          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
         run: |
-          if [ -z "$SERVER_HOST" ] || [ -z "$SERVER_USER" ] || [ -z "$SSH_PRIVATE_KEY" ]; then
-            echo "::error::Add SERVER_HOST, SERVER_USER and SSH_PRIVATE_KEY under Settings -> Secrets and variables -> Actions"
-            exit 1
-          fi
+          set -euo pipefail
           install -d -m 700 ~/.ssh
-          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/deploy_key
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
-          if [ -n "$SSH_KNOWN_HOSTS" ]; then
-            printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
-          else
-            ssh-keyscan -p "$SERVER_PORT" -H "$SERVER_HOST" > ~/.ssh/known_hosts 2>/dev/null
-          fi
-          echo "SSH_CMD=ssh -i $HOME/.ssh/deploy_key -p $SERVER_PORT -o BatchMode=yes -o ConnectTimeout=20" >> "$GITHUB_ENV"
-
-      - name: Upload to server
-        run: |
-          $SSH_CMD "$SERVER_USER@$SERVER_HOST" "mkdir -p $REMOTE_STAGE"
-          rsync -az --delete -e "$SSH_CMD" stage/ "$SERVER_USER@$SERVER_HOST:$REMOTE_STAGE/"
-
-      - name: Deploy
-        run: |
-          $SSH_CMD "$SERVER_USER@$SERVER_HOST" \
-            "bash $REMOTE_STAGE/remote-deploy.sh ${{ github.sha }}"
-
-      - name: Check live URLs
-        run: |
-          check() {
-            for attempt in 1 2 3 4 5; do
-              code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "$1" || true)
-              echo "$1 attempt $attempt: HTTP $code"
-              [ "$code" = "200" ] && return 0
-              sleep 5
-            done
-            echo "::error::$1 did not return 200"
-            return 1
+          ssh-keygen -y -f ~/.ssh/deploy_key >/dev/null || {
+            echo "DEPLOY_SSH_KEY is not a valid OpenSSH private key." >&2; exit 1
           }
-          check https://thetrendsnap.com/
-          check https://admin.thetrendsnap.com/api/health
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          echo "SSH_OPTS=-i $HOME/.ssh/deploy_key -o StrictHostKeyChecking=yes -o BatchMode=yes" >> "$GITHUB_ENV"
+
+      - name: Upload
+        run: |
+          set -euo pipefail
+          test -f dist/index.html
+          rsync -a --delete -e "ssh $SSH_OPTS" dist/ "$DEPLOY_USER@$DEPLOY_HOST:/srv/thetrendsnap/release/"
+
+      - name: Check the live site
+        # Warn only: on the first deploy DNS may not point at the server yet.
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 https://thetrendsnap.com/ || true)
+          if [ "$code" = "200" ]; then echo "https://thetrendsnap.com/ answers 200."
+          else echo "::warning::https://thetrendsnap.com/ answered '$code', not 200. Check DNS and nginx."; fi
 
       - name: Remove SSH key
         if: always()
