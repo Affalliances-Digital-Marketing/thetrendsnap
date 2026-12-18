@@ -7,7 +7,9 @@ export default defineConfig({
   resolve: {
     alias: { "@": path.resolve(__dirname, "./src") },
   },
-  server: { port: 5175, host: true },
+  // Dev server stays on localhost: a Vite dev server reachable from the network
+  // lets anyone read files and run code. Production serves the built dist/.
+  server: { port: 5175 },
   build: {
     target: "es2020",
     cssCodeSplit: true,

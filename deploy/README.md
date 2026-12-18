@@ -1,59 +1,46 @@
 # Deployment
 
-Push to `main` and GitHub Actions deploys both apps to the VPS (`72.60.221.29`).
+`.github/workflows/deploy.yml` builds on GitHub's runner and copies finished
+files to the VPS (`72.60.221.29`, Ubuntu 24.04, Node 24). Nothing is built,
+installed or run in development mode on the server.
 
 ```
-git push origin main
-  build job   npm ci, typecheck, vite build (frontend); npm ci + load app.js (backend)
-  deploy job  rsync to /var/www/.deploy/thetrendsnap/incoming
-              ssh -> deploy/remote-deploy.sh <sha>
-                backup  -> /var/www/.deploy/thetrendsnap/backups/<time>-<sha>
-                backend -> /var/www/admin.thetrendsnap.com, npm ci if lockfile changed, pm2 reload, health check
-                frontend-> /var/www/thetrendsnap.com/dist swapped in
-                any error -> backup restored automatically
-  check       https://thetrendsnap.com and https://admin.thetrendsnap.com/api/health return 200
+push to main (or Actions -> Deploy -> Run workflow)
+  plan   deploy the app whose folder changed; both on a manual run or a workflow change
+  api    npm ci --omit=dev into release/, load check
+         rsync release/ -> /srv/trendsnap-api/release/
+         sudo -n /usr/local/bin/deploy-reload-trendsnap-api
+         wait for 200 from http://127.0.0.1:9000/api/health (on the server)
+  site   npm ci, npm run build (sitemap, tsc, vite build)
+         rsync dist/ -> /srv/thetrendsnap/release/   (nginx serves it, SPA fallback to /index.html)
+         check https://thetrendsnap.com/ (warning only)
 ```
 
-Pull requests run only the build job.
+## Server prerequisites
 
-## What stays on the server only
-
-- `/var/www/admin.thetrendsnap.com/.env` (backend secrets)
-- `/var/www/thetrendsnap.com/.env` (not used by CI; the build takes `VITE_*` from the workflow)
-- `node_modules` in both folders
-
-Deploys never overwrite or delete these.
+- User `deploy-trendsnap` (no root, no other sudo rights), with the CI public
+  key in its `authorized_keys`, able to write `/srv/trendsnap-api/release/` and
+  `/srv/thetrendsnap/release/`.
+- `/usr/local/bin/deploy-reload-trendsnap-api`, owned by root, takes no
+  arguments, allowed to `deploy-trendsnap` by sudoers with NOPASSWD. It starts
+  or reloads the API as `node server.js` with `/srv/trendsnap-api/release` as
+  the working directory, `NODE_ENV=production`, and the API's environment
+  (`MONGO_URI`, `JWT_SECRET`, ... see `admin.thetrendsnap.com/.env.example`)
+  from a file outside `release/`, which every deploy replaces.
+- The API listens on `127.0.0.1:9000`; nginx proxies `admin.thetrendsnap.com`
+  to it.
 
 ## GitHub secrets
 
-Repository -> Settings -> Secrets and variables -> Actions -> New repository secret:
-
 | Name | Value |
 | --- | --- |
-| `SERVER_HOST` | `72.60.221.29` |
-| `SERVER_USER` | `root` |
-| `SSH_PRIVATE_KEY` | private key of the deploy key pair, including the BEGIN/END lines |
-| `SERVER_PORT` | optional, only if SSH is not on 22 |
-| `SSH_KNOWN_HOSTS` | optional, output of `ssh-keyscan 72.60.221.29` |
+| `DEPLOY_SSH_KEY` | the deploy key's OpenSSH private key, BEGIN/END lines included |
+| `DEPLOY_KNOWN_HOSTS` | the server's host key line(s), e.g. from `ssh-keyscan 72.60.221.29`, checked against the server |
 
-Optional variables (same page, Variables tab): `VITE_API_URL`, `VITE_SITE_URL`.
+The site's `VITE_*` values are public and set in the workflow.
 
-## Rollback
+## First admin
 
-```bash
-ssh root@72.60.221.29
-ls -1t /var/www/.deploy/thetrendsnap/backups/          # newest first
-B=/var/www/.deploy/thetrendsnap/backups/<folder>
-tar -xzf $B/api.tgz -C /var/www/admin.thetrendsnap.com && pm2 reload admin.thetrendsnap.com
-rm -rf /var/www/thetrendsnap.com/dist && cp -a $B/dist /var/www/thetrendsnap.com/dist
-```
-
-Or revert the commit on GitHub and push; the pipeline deploys the reverted code.
-
-## Useful commands
-
-```bash
-pm2 logs admin.thetrendsnap.com --lines 100
-curl -s localhost:9000/api/health
-cat /var/www/.deploy/thetrendsnap/current-version
-```
+`node create-admin.js <email> <password> [name]` from the release folder, with
+the API's environment loaded. Further admins are added from the admin panel's
+Settings page by a signed-in superadmin.

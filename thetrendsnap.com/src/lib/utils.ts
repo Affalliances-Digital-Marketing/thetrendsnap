@@ -266,16 +266,16 @@ export function imageAlt(image: ApiImage | undefined, fallback: string): string 
 
 /**
  * Cloudinary assets can be resized on the fly, which keeps cards light.
- * Requests run at 2x the CSS box (capped) with `q_auto:best`, so images stay
- * crisp on retina screens; any other host is returned untouched.
+ * Requests run at 2x the CSS box, capped at 1600px, with plain `q_auto` (no
+ * `:best`, no `dpr_auto`) to keep bytes down; any other host is returned untouched.
  */
 export function optimizedImage(url: string, width: number): string {
   if (!url) return "";
   if (!url.includes("res.cloudinary.com") || !url.includes("/upload/")) return url;
   if (/\/upload\/[a-z]_[^/]+\//.test(url)) return url; // already transformed
 
-  const retina = Math.min(2400, Math.round(width * 2));
-  return url.replace("/upload/", `/upload/f_auto,q_auto:best,dpr_auto,w_${retina},c_limit/`);
+  const retina = Math.min(1600, Math.round(width * 2));
+  return url.replace("/upload/", `/upload/f_auto,q_auto,c_limit,w_${retina}/`);
 }
 
 /* ------------------------------------------------------------------ */

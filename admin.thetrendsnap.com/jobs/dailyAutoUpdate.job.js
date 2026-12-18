@@ -97,6 +97,13 @@ const fetchTopNews = async (query) => {
 ========================= */
 
 const dailyAutoUpdateJob = () => {
+  // Every article starts from a GNews search; without the key there is
+  // nothing to do, so the job stays off instead of failing on every run.
+  if (!GNEWS_API_KEY) {
+    console.log("ℹ️  Auto News job off: GNEWS_API_KEY is not set");
+    return;
+  }
+
   const runJob = async () => {
     console.log("🕒 Auto News Job Started");
 
@@ -242,8 +249,9 @@ const news = new News({
     }
   };
 
-  // Manual run (for testing)
-  runJob();
+  // Extra run at boot for local testing only: in production every restart and
+  // deploy would publish another batch of articles.
+  if (process.env.NODE_ENV !== "production") runJob();
 
   // Cron run
   cron.schedule(process.env.CRON_TIME || "0 2 * * *", runJob);
